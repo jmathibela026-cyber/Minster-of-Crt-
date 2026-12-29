@@ -1,20 +1,29 @@
 name: gold-alerts
 on:
   schedule:
-    - cron: "1,31 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
+    inputs:
+      quiet:
+        description: "No bot check message (true or false)"
+        default: "false"
 permissions:
   contents: write
+concurrency:
+  group: gold-alerts
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main
       - run: python3 bot.py
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           CHAT_ID: ${{ secrets.CHAT_ID }}
           DATA_KEY: ${{ secrets.DATA_KEY }}
+          QUIET: ${{ inputs.quiet }}
       - name: Remember last signal
         run: |
           if [ -f last.txt ]; then
