@@ -3,8 +3,18 @@ from datetime import datetime, timedelta, timezone
 
 ATR_LEN, MULT = 10, 3.0
 
+# name: (source, symbol, decimals)
+MARKETS = {
+    "XAUUSD": ("twelve", "XAU/USD", 2),
+    "EURUSD": ("twelve", "EUR/USD", 5),
+    "USDJPY": ("twelve", "USD/JPY", 3),
+    "US30":   ("yahoo", "YM=F", 0),   # Dow futures
+    "US100":  ("yahoo", "NQ=F", 2),   # Nasdaq 100 futures
+}
+
 def get_json(url, data=None):
-    with urllib.request.urlopen(url, data=data, timeout=30) as r:
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=30) as r:
         return json.load(r)
 
 def send(text):
@@ -12,19 +22,33 @@ def send(text):
     body = urllib.parse.urlencode({"chat_id": os.environ["CHAT_ID"].strip(), "text": text}).encode()
     get_json(f"https://api.telegram.org/bot{token}/sendMessage", body)
 
-def candles():
-    q = urllib.parse.urlencode({"symbol": "XAU/USD", "interval": "30min", "outputsize": 500,
+def twelve(symbol):
+    q = urllib.parse.urlencode({"symbol": symbol, "interval": "30min", "outputsize": 500,
                                 "timezone": "UTC", "apikey": os.environ["DATA_KEY"].strip()})
     res = get_json("https://api.twelvedata.com/time_series?" + q)
     if "values" not in res:
-        raise SystemExit("Data error: " + str(res.get("message", res)))
-    now = datetime.now(timezone.utc)
+        raise ValueError(res.get("message", "no data"))
+    return [(datetime.strptime(v["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc),
+             float(v["high"]), float(v["low"]), float(v["close"])) for v in reversed(res["values"])]
+
+def yahoo(symbol):
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/"
+           + urllib.parse.quote(symbol) + "?interval=30m&range=1mo")
+    res = get_json(url)["chart"]["result"][0]
+    q = res["indicators"]["quote"][0]
     out = []
-    for v in reversed(res["values"]):
-        t = datetime.strptime(v["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
-        if t + timedelta(minutes=30) <= now:  # closed candles only
-            out.append((t, float(v["high"]), float(v["low"]), float(v["close"])))
+    for ts, h, l, c in zip(res["timestamp"], q["high"], q["low"], q["close"]):
+        if None not in (h, l, c) and ts % 1800 == 0:  # skip gaps and the live price row
+            out.append((datetime.fromtimestamp(ts, timezone.utc), h, l, c))
     return out
+
+def candles(source, symbol):
+    rows = twelve(symbol) if source == "twelve" else yahoo(symbol)
+    now = datetime.now(timezone.utc)
+    rows = [r for r in rows if r[0] + timedelta(minutes=30) <= now]  # closed candles only
+    if len(rows) < 100:
+        raise ValueError("not enough candles")
+    return rows
 
 def signals(c):
     """Same logic as TradingView ta.supertrend. Returns [(open_time, side, close)]."""
@@ -38,7 +62,7 @@ def signals(c):
         if up is None:
             up, lo = new_up, new_lo
             continue
-        prev_close, prev_up, prev_d = c[i-1][3], up, d
+        prev_close, prev_d = c[i-1][3], d
         lo = new_lo if new_lo > lo or prev_close < lo else lo
         up = new_up if new_up < up or prev_close > up else up
         if prev_d == 1:
@@ -49,21 +73,46 @@ def signals(c):
             out.append((t, "BUY" if d == -1 else "SELL", close))
     return out
 
+def load_saved():
+    if not os.path.exists("last.txt"):
+        return {}
+    text = open("last.txt").read().strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        return {"XAUUSD": text}  # file from the gold-only version
+
 def main():
-    c = candles()
-    s = signals(c)
-    if os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch":
-        send(f"Bot is working. XAUUSD last closed price: {c[-1][3]:.2f}")
-    if not s:
-        return
-    t, side, price = s[-1]
-    close_time = t + timedelta(minutes=30)
-    saved = open("last.txt").read().strip() if os.path.exists("last.txt") else ""
-    fresh = datetime.now(timezone.utc) - close_time < timedelta(hours=2)
-    if fresh and saved != t.isoformat():
-        local = close_time + timedelta(hours=2)  # South Africa time
-        send(f"{side} XAUUSD (30m) at {price:.2f}\nCandle closed {local:%H:%M}")
-        open("last.txt", "w").write(t.isoformat())
+    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("QUIET") != "true"
+    saved, report, working = load_saved(), [], 0
+    for name, (source, symbol, dp) in MARKETS.items():
+        try:
+            c = candles(source, symbol)
+        except Exception as e:  # one failing market must not stop the others
+            print(name, "failed:", e)
+            report.append(f"{name}: FAILED ({e})")
+            continue
+        working += 1
+        report.append(f"{name}: {c[-1][3]:.{dp}f}")
+        s = signals(c)
+        if not s:
+            continue
+        t, side, price = s[-1]
+        closed = t + timedelta(minutes=30)
+        age = datetime.now(timezone.utc) - closed
+        if age < timedelta(hours=12) and saved.get(name) != t.isoformat():
+            sast = timezone(timedelta(hours=2))  # Johannesburg time
+            minutes = int(age.total_seconds() // 60)
+            late = f"\nLATE by {minutes} min, check the chart first" if minutes > 10 else ""
+            send(f"{side} {name} (30m) at {price:.{dp}f}\n"
+                 f"Candle closed {closed.astimezone(sast):%H:%M} Johannesburg time{late}")
+            saved[name] = t.isoformat()
+            with open("last.txt", "w") as f:
+                json.dump(saved, f)
+    if manual:
+        send("Bot check:\n" + "\n".join(report))
+    if not working:
+        raise SystemExit("All markets failed")
 
 if __name__ == "__main__":
     main()
