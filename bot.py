@@ -5,11 +5,12 @@ ATR_LEN, MULT = 10, 3.0
 
 # name: (source, symbol, decimals)
 MARKETS = {
-    "XAUUSD": ("twelve", "XAU/USD", 2),
     "EURUSD": ("twelve", "EUR/USD", 5),
+    "GBPUSD": ("twelve", "GBP/USD", 5),
     "USDJPY": ("twelve", "USD/JPY", 3),
+    "BTCUSD": ("twelve", "BTC/USD", 2),
     "US30":   ("yahoo", "YM=F", 0),   # Dow futures
-    "US100":  ("yahoo", "NQ=F", 2),   # Nasdaq 100 futures
+    "NAS100": ("yahoo", "NQ=F", 2),   # Nasdaq 100 futures
 }
 
 def get_json(url, data=None):
@@ -36,9 +37,12 @@ def yahoo(symbol):
            + urllib.parse.quote(symbol) + "?interval=30m&range=1mo")
     res = get_json(url)["chart"]["result"][0]
     q = res["indicators"]["quote"][0]
+    latest = res["meta"].get("regularMarketTime", 0)  # how far the feed has got
+    now = datetime.now(timezone.utc).timestamp()
     out = []
     for ts, h, l, c in zip(res["timestamp"], q["high"], q["low"], q["close"]):
-        if None not in (h, l, c) and ts % 1800 == 0:  # skip gaps and the live price row
+        done = latest >= ts + 1800 or now >= ts + 2700  # candle fully received
+        if None not in (h, l, c) and ts % 1800 == 0 and done:
             out.append((datetime.fromtimestamp(ts, timezone.utc), h, l, c))
     return out
 
@@ -86,6 +90,11 @@ def main():
     manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and os.environ.get("QUIET") != "true"
     saved, report, working = load_saved(), [], 0
     for name, (source, symbol, dp) in MARKETS.items():
+        # Twelve Data has a daily limit, so only ask it just after a candle closes
+        due = manual or os.environ.get("GITHUB_EVENT_NAME") == "schedule" \
+              or datetime.now(timezone.utc).minute % 30 <= 3
+        if source == "twelve" and not due:
+            continue
         try:
             c = candles(source, symbol)
         except Exception as e:  # one failing market must not stop the others
@@ -105,13 +114,14 @@ def main():
             minutes = int(age.total_seconds() // 60)
             late = f"\nLATE by {minutes} min, check the chart first" if minutes > 10 else ""
             send(f"{side} {name} (30m) at {price:.{dp}f}\n"
-                 f"Candle closed {closed.astimezone(sast):%H:%M} Johannesburg time{late}")
+                 f"Chart candle: {t.astimezone(sast):%H:%M} (closed {closed.astimezone(sast):%H:%M})\n"
+                 f"Johannesburg time{late}")
             saved[name] = t.isoformat()
             with open("last.txt", "w") as f:
                 json.dump(saved, f)
     if manual:
         send("Bot check:\n" + "\n".join(report))
-    if not working:
+    if report and not working:
         raise SystemExit("All markets failed")
 
 if __name__ == "__main__":
