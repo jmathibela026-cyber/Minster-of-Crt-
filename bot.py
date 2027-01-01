@@ -109,13 +109,13 @@ def main():
         t, side, price = s[-1]
         closed = t + timedelta(minutes=30)
         age = datetime.now(timezone.utc) - closed
-        if age < timedelta(hours=12) and saved.get(name) != t.isoformat():
+        limit = 10 if source == "twelve" else 15  # minutes; older signals are not sent
+        if age <= timedelta(minutes=limit) and saved.get(name) != t.isoformat():
             sast = timezone(timedelta(hours=2))  # Johannesburg time
-            minutes = int(age.total_seconds() // 60)
-            late = f"\nLATE by {minutes} min, check the chart first" if minutes > 10 else ""
             send(f"{side} {name} (30m) at {price:.{dp}f}\n"
                  f"Chart candle: {t.astimezone(sast):%H:%M} (closed {closed.astimezone(sast):%H:%M})\n"
-                 f"Johannesburg time{late}")
+                 f"Johannesburg time\n"
+                 "Always check your chart before entering a trade.")
             saved[name] = t.isoformat()
             with open("last.txt", "w") as f:
                 json.dump(saved, f)
