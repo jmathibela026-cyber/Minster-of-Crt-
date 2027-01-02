@@ -1,5 +1,6 @@
 import json, os, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 ATR_LEN, MULT = 10, 3.0
 
@@ -46,10 +47,18 @@ def yahoo(symbol):
             out.append((datetime.fromtimestamp(ts, timezone.utc), h, l, c))
     return out
 
+def weekend(t):
+    """Forex and US index markets are shut from Friday 17:00 to Sunday 17:00 New York time."""
+    ny = t.astimezone(ZoneInfo("America/New_York"))
+    day, hour = ny.weekday(), ny.hour  # Monday is 0
+    return (day == 4 and hour >= 17) or day == 5 or (day == 6 and hour < 17)
+
 def candles(source, symbol):
     rows = twelve(symbol) if source == "twelve" else yahoo(symbol)
     now = datetime.now(timezone.utc)
     rows = [r for r in rows if r[0] + timedelta(minutes=30) <= now]  # closed candles only
+    if symbol != "BTC/USD":  # Bitcoin trades all weekend
+        rows = [r for r in rows if not weekend(r[0])]
     if len(rows) < 100:
         raise ValueError("not enough candles")
     return rows
